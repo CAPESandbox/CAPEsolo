@@ -172,38 +172,29 @@ def Extract(configHits, analysisDir, jsonResults=False, newPayloads=None, seen=N
         hitName = hit.get(hitPath, "")
         modPath = os.path.join(customParsers, f"{hitName}.py")
 
-        for parser in CAPE_PARSERS:
-            try:
-                decoderModule = importlib.import_module(f"cape_parsers.CAPE.{parser}.{hitName}", __package__)
-            except (ImportError, IndexError, AttributeError):
-                continue
-            except SyntaxError as e:
-                print(f"CAPE parser: Fix your code in {parser}/{hitName} - {e}")
-            except Exception as e:
-                print(f"CAPE parser: Fix your code in {parser}/{hitName} - {e}")
-
-        if not decoderModule:
+        # Desktop\custom wins over cape_parsers, and cape_parsers core over community.
+        if os.path.exists(modPath):
             try:
                 spec = importlib.util.spec_from_file_location(hitName, modPath)
-                decoderModule = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(decoderModule)
-            except (FileNotFoundError, ImportError, AttributeError):
-                # Nothing under cape_parsers and nothing on the Desktop either. Recorded
-                # rather than skipped in silence: this is the path a family with no parser
-                # at all takes, and the tab otherwise showed no trace of the hit, which
-                # reads as "no config in this file" instead of "no parser for this family".
-                entries.append(
-                    {
-                        "path": str(hitPath),
-                        "family": hitName,
-                        "error": f"No parser for {hitName}",
-                    }
-                )
-                continue
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                decoderModule = module
             except SyntaxError as e:
                 print(f"CAPE parser: Fix your code in {modPath} - {e}")
             except Exception as e:
                 print(f"CAPE parser: Fix your code in {modPath} - {e}")
+
+        if not decoderModule:
+            for parser in CAPE_PARSERS:
+                try:
+                    decoderModule = importlib.import_module(f"cape_parsers.CAPE.{parser}.{hitName}", __package__)
+                    break
+                except (ImportError, IndexError, AttributeError):
+                    continue
+                except SyntaxError as e:
+                    print(f"CAPE parser: Fix your code in {parser}/{hitName} - {e}")
+                except Exception as e:
+                    print(f"CAPE parser: Fix your code in {parser}/{hitName} - {e}")
 
         if decoderModule:
             cfg = ""

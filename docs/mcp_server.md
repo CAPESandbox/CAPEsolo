@@ -153,7 +153,7 @@ the bytes first and pass back the returned path.
 | Tool | Description |
 |------|-------------|
 | `capesolo_upload_file` | Write a file into the VM. Args: `filename`, `data_base64`, `destination`, `append`, `sha256`. Returns the guest `path`, `size` and `sha256`. |
-| `capesolo_list_uploads` | List both destinations with sizes and SHA-256 hashes. |
+| `capesolo_list_uploads` | List every destination with sizes and SHA-256 hashes. |
 
 ### 4.1. Destinations
 
@@ -161,9 +161,10 @@ the bytes first and pass back the returned path.
 |---------------|-----------|---------|
 | `desktop` (default) | `%USERPROFILE%\Desktop` | **any** extension, including none |
 | `custom` | `%USERPROFILE%\Desktop\custom` | only `.yar`, `.yara`, `.py` |
+| `scripts` | `%USERPROFILE%\Desktop\scripts` | only `.py` - scripts for `capesolo_run_python` (4.4) |
 
-There is no path argument - the destination is a fixed choice of those two, and the filename
-is reduced to a sanitized basename. `Desktop\custom` is created on first use.
+There is no path argument - the destination is a fixed choice of those three, and the filename
+is reduced to a sanitized basename. `Desktop\custom` and `Desktop\scripts` are created on first use.
 
 `desktop` is deliberately unrestricted because samples are arbitrary by nature: `.exe`,
 `.dll`, `.doc`, `.js`, extensionless, or mislabelled on purpose. `custom` is restricted to
@@ -176,7 +177,8 @@ step:
 
 * **`.yar` / `.yara`** - merged into the **CAPE** YARA category alongside the built-in rules.
 * **`.py`** - a config extractor, loaded **only when its filename matches the name of the YARA
-  rule that hit**, exposing either `extract_config(filedata)` or `config(filedata)`.
+  rule that hit**, exposing either `extract_config(filedata)` or `config(filedata)`. It
+  overrides a `cape_parsers` parser of the same name (core, then community, are the fallbacks).
 
   The triggering rule can be **any** rule CAPEsolo has, including a bundled one - so a `.py`
   on its own is a valid upload and often the only file you need. `NitrogenLoader.py` pairs
@@ -215,6 +217,24 @@ interrupted upload leaves a short file that the next `append=false` call overwri
 > guest path straight to `capesolo_analyze_sample`; `capesolo_list_uploads` reports the SHA-256
 > either way, so verification is identical. Chunking is for scripts driving the endpoint
 > directly, where nothing transits a context window.
+
+### 4.4. Reading, scanning and scripting Desktop files
+
+These work on files already in the VM - copied in by any means - so samples, rules and
+parsers never have to leave it. `path` is relative to the Desktop (empty for the Desktop
+itself) or an absolute path inside it; anything outside the Desktop is refused. Where a tool
+takes `archive_member_path`, `path` is a (password) ZIP and that member is extracted with
+`SFlock2` into the analysis directory's `mcp_staging` folder, never off the VM.
+
+| Tool | Description |
+|------|-------------|
+| `capesolo_list_files` | A folder's subfolders and files (sizes, SHA-256), or a ZIP's members (sizes, encrypted flag). |
+| `capesolo_read_file` | `size` bytes (1 MiB default, 16 MiB max) from `offset`, as base64, with the whole file's `file_size`, `sha256` and an `eof` flag. |
+| `capesolo_static_scan` | CAPEsolo's YARA and config extraction on one file, without detonating it - the same rules and parser lookup an analysis uses. `parsers` shows, per family a hit's `cape_type` names, which of `cape_parsers` core, community and `Desktop\custom\<family>.py` exist, and `used`: custom wins over core, and core over community. `configs` gives each family's fields, or why there are none - a parser that raises also reads as no config, so call it from `capesolo_run_python` to see the traceback. `cape_parsers` modules stay imported in the server: restart it after reinstalling cape-parsers. |
+| `capesolo_run_python` | Run `Desktop\scripts\<script>` with CAPEsolo's own Python (so `CAPEsolo`, `cape_parsers`, `yara` and `pefile` import), working directory `Desktop\scripts`. Args: `script`, `args` (list of strings), `timeout_seconds` (120 default, 3600 max). Returns `returncode` and the last 1 MiB of `stdout` and `stderr`. |
+
+> **`capesolo_run_python` is remote code execution in the guest by design**, like a `.py` in
+> `custom`. Keep `CAPESOLO_MCP_TOKEN` set and the port on a host-only network (see 3.3).
 
 ---
 

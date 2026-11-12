@@ -4,11 +4,14 @@ import configparser
 import copy
 import hashlib
 import hmac
+import importlib.util
 import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -48,6 +51,7 @@ from CAPEsolo.capelib.cmdconsts import (
     CMD_TRACE,
     CMD_XREFS,
 )
+from CAPEsolo.capelib.cape_utils import get_cape_name_from_yara_hit
 from CAPEsolo.capelib.config_paths import config_paths
 from CAPEsolo.capelib.cfg import MAX_BLOCKS, BuildCfg, CallOperand, LayoutCfg, StaticSlotAddress
 from CAPEsolo.capelib.console_commands import SearchPatternHex
@@ -55,7 +59,9 @@ from CAPEsolo.capelib.resultserver import ResultServer
 from CAPEsolo.capelib.utils import sanitize_filename
 from CAPEsolo.capelib.utils import LoadFilesJson
 from CAPEsolo.classes.html_report import ReportHTML
+from CAPEsolo.capelib.yaralib import YaraProcessor
 from CAPEsolo.capelib import result_queries
+from CAPEsolo.classes.configs_panel import Extract
 from CAPEsolo.classes.json_report import GetResults, WriteJsonFile
 from CAPEsolo.lib.common.hashing import hash_file
 from CAPEsolo.utils.update_yara import Update
@@ -117,8 +123,15 @@ MAX_UPLOAD_BYTES = 256 * 1024 * 1024
 # where those loaders look.
 DESKTOP_DIR = Path(os.path.expanduser("~")) / "Desktop"
 CUSTOM_DIR = DESKTOP_DIR / "custom"
-UPLOAD_DESTINATIONS = {"desktop": DESKTOP_DIR, "custom": CUSTOM_DIR}
+# Kept apart from custom, where a .py is loaded as the config parser of the family it is named after.
+SCRIPTS_DIR = DESKTOP_DIR / "scripts"
+UPLOAD_DESTINATIONS = {"desktop": DESKTOP_DIR, "custom": CUSTOM_DIR, "scripts": SCRIPTS_DIR}
 CUSTOM_EXTENSIONS = (".yar", ".yara", ".py")
+DESTINATION_EXTENSIONS = {"custom": CUSTOM_EXTENSIONS, "scripts": (".py",)}
+MAX_READ_BYTES = 16 * 1024 * 1024
+DEFAULT_READ_BYTES = 1024 * 1024
+MAX_SCRIPT_TIMEOUT_SECONDS = 3600
+MAX_SCRIPT_OUTPUT = 1024 * 1024
 SANDBOXPACKAGES = (
     "Shellcode",
     "Shellcode_trace",
@@ -1162,10 +1175,11 @@ class AnalysisJobManager:
         if not name or name in (".", ".."):
             return None, {"ok": False, "error": f"filename is not usable after sanitizing: {filename}"}
 
-        if destination == "custom" and not name.lower().endswith(CUSTOM_EXTENSIONS):
+        allowed = DESTINATION_EXTENSIONS.get(destination)
+        if allowed and not name.lower().endswith(allowed):
             return None, {
                 "ok": False,
-                "error": f"custom uploads must be one of {', '.join(CUSTOM_EXTENSIONS)}; got '{name}'.",
+                "error": f"{destination} uploads must be one of {', '.join(allowed)}; got '{name}'.",
             }
 
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -1245,6 +1259,166 @@ class AnalysisJobManager:
                     )
             listings[name] = {"directory": str(directory), "exists": directory.exists(), "files": entries}
         return {"ok": True, **listings}
+
+    @staticmethod
+    def _resolve_desktop_path(path: Any) -> tuple[Path | None, dict[str, Any] | None]:
+        """Resolve path (relative to the Desktop, or absolute) to something on the Desktop."""
+        if not isinstance(path, str):
+            return None, {"ok": False, "error": "path must be a string."}
+        desktop = DESKTOP_DIR.resolve()
+        resolved = (desktop / path.strip()).resolve()
+        if not resolved.is_relative_to(desktop):
+            return None, {"ok": False, "error": f"path is outside the Desktop: {path}"}
+        if not resolved.exists():
+            return None, {"ok": False, "error": f"path does not exist: {resolved}"}
+        return resolved, None
+
+    def _resolve_target(self, path: str, archive_member_path: str, zip_password: str) -> tuple[Path | None, dict[str, Any] | None]:
+        """The Desktop file at path, or the archive member extracted from it into the staging folder."""
+        target, error = self._resolve_desktop_path(path)
+        if error:
+            return None, error
+        if not target.is_file():
+            return None, {"ok": False, "error": f"not a file: {target}"}
+        if not archive_member_path.strip():
+            return target, None
+        try:
+            return _extract_single_file_from_password_zip(
+                zip_path=target,
+                zip_password=zip_password,
+                extract_root=self.analysis_dir / MCP_STAGING_DIR,
+                archive_member_path=archive_member_path,
+            ), None
+        except ValueError as e:
+            return None, {"ok": False, "error": str(e)}
+
+    def list_files(self, path: str = "") -> dict[str, Any]:
+        target, error = self._resolve_desktop_path(path)
+        if error:
+            return error
+        if target.is_dir():
+            entries = []
+            for item in sorted(target.iterdir()):
+                if item.is_dir():
+                    entries.append({"name": item.name, "type": "dir", "path": str(item)})
+                elif item.is_file():
+                    entries.append(
+                        {
+                            "name": item.name,
+                            "type": "file",
+                            "path": str(item),
+                            "size": item.stat().st_size,
+                            "sha256": hash_file(hashlib.sha256, str(item)),
+                        }
+                    )
+            return {"ok": True, "path": str(target), "entries": entries}
+        try:
+            with zipfile.ZipFile(target) as archive:
+                members = [
+                    {"name": info.filename, "size": info.file_size, "encrypted": bool(info.flag_bits & 1)}
+                    for info in archive.infolist()
+                    if not info.is_dir()
+                ]
+        except zipfile.BadZipFile:
+            return {"ok": False, "error": f"{target} is a file and not a ZIP; read it with capesolo_read_file."}
+        return {"ok": True, "path": str(target), "zip_members": members}
+
+    def read_file(
+        self,
+        path: str,
+        offset: int = 0,
+        size: int = DEFAULT_READ_BYTES,
+        archive_member_path: str = "",
+        zip_password: str = "infected",
+    ) -> dict[str, Any]:
+        if not isinstance(offset, int) or offset < 0:
+            return {"ok": False, "error": "offset must be a non-negative integer."}
+        if not isinstance(size, int) or not 0 < size <= MAX_READ_BYTES:
+            return {"ok": False, "error": f"size must be between 1 and {MAX_READ_BYTES}."}
+        target, error = self._resolve_target(path, archive_member_path, zip_password)
+        if error:
+            return error
+        total = target.stat().st_size
+        with target.open("rb") as f:
+            f.seek(offset)
+            data = f.read(size)
+        return {
+            "ok": True,
+            "path": str(target),
+            "file_size": total,
+            "sha256": hash_file(hashlib.sha256, str(target)),
+            "offset": offset,
+            "size": len(data),
+            "eof": offset + len(data) >= total,
+            "data_base64": base64.b64encode(data).decode(),
+        }
+
+    def static_scan(self, path: str, archive_member_path: str = "", zip_password: str = "infected") -> dict[str, Any]:
+        target, error = self._resolve_target(path, archive_member_path, zip_password)
+        if error:
+            return error
+        hits = YaraProcessor(yara_root=str(CAPESOLO_ROOT / "yara")).get_yara(str(target))
+        families = list(dict.fromkeys(name for name in map(get_cape_name_from_yara_hit, hits) if name))
+        parsers = {}
+        for family in families:
+            candidates = {}
+            for source in ("core", "community"):
+                try:
+                    spec = importlib.util.find_spec(f"cape_parsers.CAPE.{source}.{family}")
+                except ImportError:
+                    spec = None
+                candidates[source] = spec.origin if spec else None
+            custom = CUSTOM_DIR / f"{family}.py"
+            candidates["custom"] = str(custom) if custom.exists() else None
+            # Extract's order: Desktop\custom, then cape_parsers core, then community.
+            candidates["used"] = candidates["custom"] or candidates["core"] or candidates["community"]
+            parsers[family] = candidates
+        # Parser dump_files are written under the analysis directory it is given; a throwaway one
+        # keeps them out of the Desktop.
+        with tempfile.TemporaryDirectory() as dumpDir:
+            configs = Extract([{str(target): family} for family in families], dumpDir)
+        return {
+            "ok": True,
+            "path": str(target),
+            "sha256": hash_file(hashlib.sha256, str(target)),
+            "yara": [{"name": hit["name"], "meta": hit["meta"], "addresses": hit["addresses"]} for hit in hits],
+            "parsers": parsers,
+            "configs": configs,
+        }
+
+    def run_python(self, script: str, args: list[str] | None = None, timeout_seconds: int = 120) -> dict[str, Any]:
+        if args is None:
+            args = []
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            return {"ok": False, "error": "args must be a list of strings."}
+        if not isinstance(timeout_seconds, int) or not 0 < timeout_seconds <= MAX_SCRIPT_TIMEOUT_SECONDS:
+            return {"ok": False, "error": f"timeout_seconds must be between 1 and {MAX_SCRIPT_TIMEOUT_SECONDS}."}
+        if not isinstance(script, str):
+            return {"ok": False, "error": "script must be a file name in Desktop/scripts."}
+        path = SCRIPTS_DIR / Path(script.strip()).name
+        if not path.is_file():
+            return {"ok": False, "error": f"No script {path}; upload it with destination \"scripts\" first."}
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(path), *args],
+                cwd=SCRIPTS_DIR,
+                capture_output=True,
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as e:
+            return {
+                "ok": False,
+                "error": f"Script timed out after {timeout_seconds}s.",
+                "stdout": (e.stdout or b"")[-MAX_SCRIPT_OUTPUT:].decode(errors="replace"),
+                "stderr": (e.stderr or b"")[-MAX_SCRIPT_OUTPUT:].decode(errors="replace"),
+            }
+        return {
+            "ok": True,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout[-MAX_SCRIPT_OUTPUT:].decode(errors="replace"),
+            "stderr": proc.stderr[-MAX_SCRIPT_OUTPUT:].decode(errors="replace"),
+            "truncated": max(len(proc.stdout), len(proc.stderr)) > MAX_SCRIPT_OUTPUT,
+        }
 
     @property
     def _dbg(self):
@@ -2193,6 +2367,7 @@ if mcp:
         destination "custom" writes to Desktop/custom, where CAPEsolo loads custom YARA
         rules (.yar/.yara) and config extractors (.py, named after the YARA rule that hits);
         only those extensions are accepted there.
+        destination "scripts" writes .py files to Desktop/scripts for capesolo_run_python.
 
         For files larger than about 24 MB, split them: call once with append=False, then
         again with append=True for each remaining chunk. Pass sha256 on the final call to
@@ -2217,6 +2392,64 @@ if mcp:
         rules and extractors are currently installed.
         """
         return manager.list_uploads()
+
+
+    @mcp.tool()
+    def capesolo_list_files(path: str = "") -> dict[str, Any]:
+        """List a folder on the VM Desktop, or the members of a ZIP there.
+
+        path is relative to the Desktop (empty for the Desktop itself) or an absolute path
+        inside it. A folder lists its subfolders and its files with sizes and SHA-256
+        hashes; a ZIP lists its members with sizes and whether they are encrypted.
+        """
+        return manager.list_files(path)
+
+
+    @mcp.tool()
+    def capesolo_read_file(
+        path: str,
+        offset: int = 0,
+        size: int = DEFAULT_READ_BYTES,
+        archive_member_path: str = "",
+        zip_password: str = "infected",
+    ) -> dict[str, Any]:
+        """Read bytes of a file on the VM Desktop and return them as base64.
+
+        path is relative to the Desktop or an absolute path inside it. Reads size bytes
+        (16 MB max) from offset; eof says the end was reached, file_size and sha256
+        describe the whole file. With archive_member_path, path is a (password) ZIP and
+        that member is read instead, extracted inside the VM only.
+        """
+        return manager.read_file(path, offset, size, archive_member_path, zip_password)
+
+
+    @mcp.tool()
+    def capesolo_static_scan(path: str, archive_member_path: str = "", zip_password: str = "infected") -> dict[str, Any]:
+        """Run CAPEsolo's YARA and config extraction on a Desktop file, without detonating it.
+
+        Uses the same rules (Desktop/custom first, then the user and packaged CAPE rules) and
+        the same parser lookup as an analysis: a hit's cape_type names the family, and
+        Desktop/custom/<family>.py is used, else its cape_parsers core parser, else the
+        community one. parsers lists which of those exist for each family and
+        which is used; configs gives each family's extracted fields or why there are none
+        (a parser that raises reads as no config - call it from capesolo_run_python to see
+        the traceback). cape_parsers modules stay imported in the server, so a reinstalled
+        parser is only picked up after a restart. With archive_member_path, path is a
+        (password) ZIP and that member is scanned.
+        """
+        return manager.static_scan(path, archive_member_path, zip_password)
+
+
+    @mcp.tool()
+    def capesolo_run_python(script: str, args: list[str] | None = None, timeout_seconds: int = 120) -> dict[str, Any]:
+        """Run a script from Desktop/scripts with CAPEsolo's Python and return its output.
+
+        Upload the script first with capesolo_upload_file destination "scripts". It runs in
+        the VM with Desktop/scripts as its working directory, so it can import CAPEsolo,
+        cape_parsers, yara and pefile and read the samples on the Desktop. Returns
+        returncode, stdout and stderr (the last 1 MB of each).
+        """
+        return manager.run_python(script, args, timeout_seconds)
 
 
     @mcp.tool()

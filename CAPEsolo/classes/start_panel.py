@@ -183,6 +183,31 @@ def GetPreviousTarget(analysisDir):
     return None
 
 
+# A static run also processes the files beside the target, so the folder must hold only the
+# sample: a shared location, a folder with subfolders or one with many files is refused.
+MAX_SIBLING_FILES = 50
+
+
+def GetSiblingFiles(target, sharedDirs):
+    """(files, reason): the other files in target's folder, or [] and why it was refused.
+    A shared folder (the Desktop, a drive root, ...) is the normal place for a lone sample,
+    so it is refused with no reason to report."""
+    folder = target.parent.resolve()
+    if folder == Path(folder.anchor) or folder in sharedDirs:
+        return [], ""
+
+    siblings = []
+    for path in folder.iterdir():
+        if path.is_dir():
+            return [], f"{folder} contains subfolders"
+        if path.is_file() and path.resolve() != target.resolve():
+            siblings.append(path)
+
+    if len(siblings) > MAX_SIBLING_FILES:
+        return [], f"{folder} holds more than {MAX_SIBLING_FILES} files"
+    return sorted(siblings), ""
+
+
 class AnalyzerCompleteEvent(wx.PyCommandEvent):
     def __init__(self, etype, eid, message=None):
         super().__init__(etype, eid)
@@ -813,7 +838,8 @@ class StartPanel(wx.Panel):
 
         self.autoProcess = ui.Check(self, label="Auto-process")
         self.autoProcess.SetToolTip(
-            "Automatically process and populate the result tabs when a run completes."
+            "Automatically process and populate the result tabs when a run completes or a "
+            "static analysis is launched."
         )
         self.autoProcess.SetValue(True)
 
@@ -1674,6 +1700,71 @@ class StartPanel(wx.Panel):
         self.targetFile = targetFile
         shutil.copy(self.target, self.targetFile)
 
+    def AddSiblingFiles(self):
+        """Static only: add the other files in the target's folder to this analysis as
+        CAPE/<sha256> plus a files.json entry, so Yara, Configs and Payloads examine them too.
+        The user confirms the list first, since everything in the folder gets processed."""
+        desktop = Path(desktop_dir())
+        sharedDirs = {
+            Path(path).resolve()
+            for path in (
+                Path.home(),
+                desktop,
+                desktop / "custom",
+                desktop / "scripts",
+                download_dir(),
+                self.analysisDir,
+                self.capesoloRoot,
+            )
+        }
+        siblings, reason = GetSiblingFiles(self.target, sharedDirs)
+        if reason:
+            ui.message(
+                f"Only the target is processed: {reason}.",
+                "Static analysis",
+                wx.OK | wx.ICON_INFORMATION,
+            )
+            return
+        if not siblings:
+            return
+
+        sizes = [path.stat().st_size for path in siblings]
+        listing = "\n".join(f"{path.name}  ({size:,} bytes)" for path, size in zip(siblings, sizes))
+        prompt = (
+            f"{self.target.parent} holds {len(siblings)} other file(s), {sum(sizes):,} bytes in "
+            f"total:\n\n{listing}\n\nAre these all files of this sample? Yes processes them "
+            "with the target, No processes the target alone."
+        )
+        if ui.message(prompt, "Static analysis", wx.YES_NO | wx.ICON_QUESTION) != wx.YES:
+            return
+
+        capeDir = Path(self.analysisDir) / "CAPE"
+        capeDir.mkdir(exist_ok=True)
+        targetSha256 = self.targetFile.name[len("s_"):]
+        for path in siblings:
+            try:
+                sha256 = hash_file(hashlib.sha256, path)
+                destPath = capeDir / sha256
+                # Content addressed, so an existing file is this one: a relaunch adds nothing
+                # twice, and a copy of the target is not a second sample.
+                if sha256 == targetSha256 or destPath.exists():
+                    continue
+                shutil.copy(path, destPath)
+            except OSError as e:
+                log.warning("Could not add %s to the static analysis: %s", path, e)
+                continue
+
+            entry = {
+                "path": f"CAPE/{sha256}",
+                "filepath": str(path),
+                "pids": [],
+                "ppids": [],
+                "metadata": "",
+                "category": "CAPE",
+            }
+            with open(Path(self.analysisDir) / "files.json", "a") as fh:
+                print(json.dumps(entry, ensure_ascii=False), file=fh)
+
     def StartAnalysis(self):
         from CAPEsolo.analyzer import (
             Analyzer,
@@ -1888,7 +1979,12 @@ class StartPanel(wx.Panel):
         self.parent.targetFile = self.targetFile
 
         if self.staticAnalysis.GetValue():
+            self.AddSiblingFiles()
             ui.message("Static analysis: Check info, yara, and config tabs.", "Status", wx.OK | wx.ICON_INFORMATION)
+            # After the message, not before: a modal open while the steps render leaves the
+            # owner-drawn labels painted disabled. Steps with no static data are skipped.
+            if self.autoProcess.GetValue():
+                self.AutoProcessTabs()
             return
 
         try:
