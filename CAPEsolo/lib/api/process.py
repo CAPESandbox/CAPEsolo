@@ -10,6 +10,7 @@ import platform
 import random
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -92,6 +93,8 @@ KERNEL32.OpenThread.restype = HANDLE
 KERNEL32.OpenThread.argtypes = [DWORD, BOOL, DWORD]
 KERNEL32.GetLastError.restype = DWORD
 KERNEL32.CreateFileW.restype = HANDLE
+KERNEL32.GetExitCodeProcess.argtypes = [HANDLE, POINTER(c_ulong)]
+KERNEL32.GetExitCodeProcess.restype = BOOL
 
 NTDLL.NtQueryInformationProcess.restype = c_int
 NTDLL.NtQueryInformationProcess.argtypes = [c_void_p, c_int, c_void_p, c_ulong, POINTER(c_ulong)]
@@ -136,6 +139,10 @@ def NT_SUCCESS(val):
     return val >= 0
 
 
+def _is_valid_handle(handle) -> bool:
+    return bool(getattr(handle, "value", handle))
+
+
 class UNICODE_STRING(Structure):
     _fields_ = [
         ("Length", c_ushort),
@@ -148,6 +155,10 @@ class Process:
     """Windows process."""
 
     process_num = 0
+    # pid -> (limited-query handle, image name) held for tracked processes so the
+    # exit code stays readable even if the process dies before the loop polls it.
+    _monitor_handles = {}
+    _monitor_handles_lock = threading.Lock()
     # This adds 1 up to 30 times of 20 minutes to the startup
     # time of the process, therefore bypassing anti-vm checks
     # which check whether the VM has only been up for <10 minutes.
@@ -171,6 +182,7 @@ class Process:
         self.system_info = SYSTEM_INFO()
         self.critical = False
         self.path = None
+        self._open_failed = False
 
     def __del__(self):
         """Close open handles."""
@@ -190,6 +202,47 @@ class Process:
         """Get system information."""
         KERNEL32.GetSystemInfo(byref(self.system_info))
 
+    @classmethod
+    def retain_pid_monitor_handle(cls, pid):
+        """Retain a limited-query handle so the kernel keeps the exit code until released."""
+        pid = int(pid)
+        with cls._monitor_handles_lock:
+            if pid in cls._monitor_handles:
+                return True
+
+        h_mon = KERNEL32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not _is_valid_handle(h_mon):
+            return False
+
+        image_name = ""
+        image_name_buf = c_buffer(MAX_PATH)
+        if PSAPI.GetProcessImageFileNameA(h_mon, image_name_buf, MAX_PATH):
+            image_name = image_name_buf.value.decode(errors="replace").split("\\")[-1]
+
+        with cls._monitor_handles_lock:
+            if pid not in cls._monitor_handles:
+                cls._monitor_handles[pid] = (h_mon, image_name)
+                return True
+        KERNEL32.CloseHandle(h_mon)
+        return True
+
+    @classmethod
+    def release_monitor_handle(cls, pid):
+        """Close and remove any retained monitor handle for the given PID."""
+        with cls._monitor_handles_lock:
+            entry = cls._monitor_handles.pop(int(pid), None)
+        if entry:
+            KERNEL32.CloseHandle(entry[0])
+
+    @classmethod
+    def clear_monitor_handles(cls):
+        """Close and clear all retained monitor handles."""
+        with cls._monitor_handles_lock:
+            entries = list(cls._monitor_handles.values())
+            cls._monitor_handles.clear()
+        for h_mon, _ in entries:
+            KERNEL32.CloseHandle(h_mon)
+
     def open(self):
         """Open a process and/or thread.
         @return: operation status.
@@ -197,7 +250,7 @@ class Process:
         # Logging calls in this method can get really noisy since it's called a
         # lot. As a result only failed ctypes calls are logged, nothing else.
         ret = bool(self.pid or self.thread_id)
-        if self.pid and not self.h_process:
+        if self.pid and not self.h_process and not self._open_failed:
             if self.pid == os.getpid():
                 self.h_process = KERNEL32.GetCurrentProcess()
             else:
@@ -208,6 +261,7 @@ class Process:
             ret = True
 
             if not self.h_process:
+                self._open_failed = True
                 log.warning("failed to open process %d", self.pid)
 
         if self.thread_id and not self.h_thread:
@@ -242,11 +296,23 @@ class Process:
 
         @return: exit code value.
         """
-        if not self.h_process:
-            self.open()
+        # Prefer a retained monitor handle; keep it local so close()/__del__ never close it.
+        h_proc = self.h_process
+        if not _is_valid_handle(h_proc) and self.pid:
+            with self._monitor_handles_lock:
+                mon = self._monitor_handles.get(int(self.pid))
+            if mon:
+                h_proc = mon[0]
+            else:
+                self.open()
+                h_proc = self.h_process
+
+        if not _is_valid_handle(h_proc):
+            log.debug("Failed getting exit code for %s", self)
+            return None
 
         exit_code = c_ulong(0)
-        ok = KERNEL32.GetExitCodeProcess(self.h_process, byref(exit_code))
+        ok = KERNEL32.GetExitCodeProcess(h_proc, byref(exit_code))
         if not ok:
             log.debug("Failed getting exit code for %s", self)
             return None
@@ -286,6 +352,11 @@ class Process:
 
     def get_image_name(self):
         """Get the image name; returns an empty string on error."""
+        if not self.h_process and self.pid:
+            with self._monitor_handles_lock:
+                mon = self._monitor_handles.get(int(self.pid))
+            if mon and mon[1]:
+                return mon[1]
         if not self.h_process:
             self.open()
 

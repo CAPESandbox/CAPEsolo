@@ -225,6 +225,7 @@ class Package:
         if not kernel_analysis:
             p.inject(interest)
 
+        Process.retain_pid_monitor_handle(p.pid)
         p.resume()
         p.close()
 
