@@ -159,11 +159,12 @@ class Package:
                 if os.getenv("ProgramFiles(x86)"):
                     yield os.path.join(os.getenv("ProgramFiles(x86)"), *path[1:])
                 yield os.path.join(os.getenv("ProgramFiles").replace(" (x86)", ""), *path[1:])
-            elif basedir == "HomeDrive":
+            elif basedir in ("HomeDrive", "SystemDrive"):
                 # os.path.join() does not work well when giving just C:
                 # instead of C:\\, so we manually add the backslash.
-                homedrive = "{}\\".format(os.getenv("HomeDrive"))
-                yield os.path.join(homedrive, *path[1:])
+                drive = os.getenv(basedir)
+                if drive:
+                    yield os.path.join("{}\\".format(drive.rstrip("\\/")), *path[1:])
             elif os.getenv(basedir):
                 yield os.path.join(os.getenv(basedir), *path[1:])
             else:
