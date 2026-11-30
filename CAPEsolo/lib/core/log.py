@@ -76,6 +76,13 @@ class LogServerThread(Thread):
                 if success or KERNEL32.GetLastError() != ERROR_MORE_DATA:
                     break
 
+            if not success:
+                # ReadFile failed without returning a complete message: the client end of the pipe
+                # is gone (e.g. the monitored process exited). Discard any partial message and stop
+                # instead of busy-looping or forwarding a truncated BSON frame.
+                self.do_run = False
+                return
+
             # got an entire message, send it off to the resultserver
             if data:
                 try:
@@ -87,18 +94,14 @@ class LogServerThread(Thread):
                     log.debug("Log forwarding stopped, result server closed: %s", e)
                     self.do_run = False
                     return
-            elif not success:
-                # ReadFile failed without returning data: the client end of the pipe is gone
-                # (e.g. the monitored process exited). Stop instead of busy-looping.
-                self.do_run = False
-                return
 
     def run(self):
         """Create and run Log Server.
         @return: operation status.
         """
         try:
-            while self.do_run:
+            # Run once: looping would retry ConnectNamedPipe on the handle closed below and spin.
+            if self.do_run:
                 # Create the Named Pipe.
                 # If we receive a connection to the pipe, we invoke the handler.
                 if KERNEL32.ConnectNamedPipe(self.h_pipe, None) or KERNEL32.GetLastError() == ERROR_PIPE_CONNECTED:

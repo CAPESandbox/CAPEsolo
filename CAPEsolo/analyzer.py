@@ -55,12 +55,29 @@ from lib.common.errors import format_ntstatus
 
 KERNEL32.OpenProcess.restype = c_void_p
 KERNEL32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-KERNEL32.CreateMutexA.restype = c_void_p
-KERNEL32.OpenEventA.restype = c_void_p
+KERNEL32.CreateMutexW.restype = c_void_p
 ADVAPI32.OpenSCManagerA.restype = c_void_p
 ADVAPI32.OpenSCManagerA.argtypes = [wintypes.LPCSTR, wintypes.LPCSTR, wintypes.DWORD]
 ADVAPI32.OpenServiceW.restype = c_void_p
 ADVAPI32.OpenServiceW.argtypes = [c_void_p, wintypes.LPCWSTR, wintypes.DWORD]
+ADVAPI32.CreateServiceA.restype = c_void_p
+ADVAPI32.CreateServiceA.argtypes = [
+    c_void_p,
+    wintypes.LPCSTR,
+    wintypes.LPCSTR,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.LPCSTR,
+    wintypes.LPCSTR,
+    c_void_p,
+    wintypes.LPCSTR,
+    wintypes.LPCSTR,
+    wintypes.LPCSTR,
+]
+ADVAPI32.StartServiceA.argtypes = [c_void_p, wintypes.DWORD, c_void_p]
+ADVAPI32.StartServiceA.restype = wintypes.BOOL
 ADVAPI32.QueryServiceStatusEx.argtypes = [c_void_p, c_int, c_void_p, wintypes.DWORD, c_void_p]
 ADVAPI32.QueryServiceStatusEx.restype = wintypes.BOOL
 ADVAPI32.CloseServiceHandle.argtypes = [c_void_p]
@@ -164,7 +181,7 @@ def pids_from_image_names(suffixlist):
         if not n:
             # log.debug("psapi.GetProcessImageFileNameA failed for pid: %d", pid)
             continue
-        image_name_pystr = image_name.value.decode().lower()
+        image_name_pystr = image_name.value.decode(errors="replace").lower()
         # e.g., image name: "\device\harddiskvolume4\windows\system32\services.exe"
         if image_name_pystr.endswith(suffixlist):
             retpids.append(pid)
@@ -869,7 +886,7 @@ class Analyzer:
                         proc_counter += 1
 
         # Create the shutdown mutex.
-        KERNEL32.CreateMutexA(None, False, SHUTDOWN_MUTEX)
+        KERNEL32.CreateMutexW(None, False, SHUTDOWN_MUTEX)
         log.info("Created shutdown mutex")
         # since the various processes poll for the existence of the mutex, sleep
         # for a second to ensure they see it before they're terminated
@@ -1153,8 +1170,9 @@ class CommandPipeHandler:
         process."""
         # return struct.pack("II", self.analyzer.pid, self.analyzer.ppid)
         hidepids = set()
-        hidepids.update(HIDE_PIDS)
-        hidepids.update([self.analyzer.pid, self.analyzer.ppid])
+        if HIDE_PIDS:
+            hidepids.update(HIDE_PIDS)
+        hidepids.update(pid for pid in (self.analyzer.pid, self.analyzer.ppid) if pid)
         return struct.pack("%dI" % len(hidepids), *hidepids)
 
     def _handle_kterminate(self, data):
@@ -1176,13 +1194,18 @@ class CommandPipeHandler:
         self.analyzer.process_lock.acquire()
         process_id = int(data)
         thread_id = None
-        if process_id and process_id not in (self.analyzer.pid, self.analyzer.ppid, self.analyzer.process_list.pids):
+        if (
+            process_id
+            and process_id not in (self.analyzer.pid, self.analyzer.ppid)
+            and process_id not in self.analyzer.process_list.pids
+        ):
             proc = Process(options=self.analyzer.options, config=self.analyzer.config, pid=process_id, thread_id=thread_id)
             filepath = proc.get_filepath()
             filename = os.path.basename(filepath)
-            if not in_protected_path(filename):
+            if not in_protected_path(filepath):
                 self.analyzer.process_list.add_pid(process_id)
                 log.info("Announce process name : %s", filename)
+            proc.close()
         self.analyzer.process_lock.release()
 
     def _handle_kerror(self, error_msg):
@@ -1364,7 +1387,7 @@ class CommandPipeHandler:
         self.analyzer.process_lock.acquire()
         for process_id in self.analyzer.process_list.pids:
             event_name = TERMINATE_EVENT + str(process_id)
-            event_handle = KERNEL32.OpenEventA(EVENT_MODIFY_STATE, False, event_name)
+            event_handle = KERNEL32.OpenEventW(EVENT_MODIFY_STATE, False, event_name)
             if event_handle:
                 KERNEL32.SetEvent(event_handle)
                 KERNEL32.CloseHandle(event_handle)
@@ -1423,12 +1446,17 @@ class CommandPipeHandler:
             return
 
         # Open the process and inject the monitor
-        proc = Process(pid=process_id, thread_id=thread_id)
+        proc = Process(
+            options=self.analyzer.options,
+            config=self.analyzer.config,
+            pid=process_id,
+            thread_id=thread_id,
+        )
 
         filepath = proc.get_filepath()
         filename = os.path.basename(filepath)
 
-        if not self.analyzer.files.is_protected_filename(filename):
+        if not in_protected_path(filepath) and not self.analyzer.files.is_protected_filename(filename):
             # Add the new process ID to the list of monitored processes.
             self.analyzer.process_list.add_pid(process_id)
 
@@ -1438,6 +1466,9 @@ class CommandPipeHandler:
             proc.inject(interest=filepath, nosleepskip=True)
             self.analyzer.LASTINJECT_TIME = timeit.default_timer()
             log.info("Injected into process with pid %s and name %s", proc.pid, filename)
+        else:
+            self.analyzer.process_lock.release()
+        proc.close()
 
     def _handle_process(self, data):
         """Request for injection into a process."""
@@ -1453,8 +1484,6 @@ class CommandPipeHandler:
                 # monitored already, otherwise we would generate
                 # polluted logs.
                 if process_id not in self.analyzer.process_list.pids:
-                    if process_id not in INJECT_LIST:
-                        INJECT_LIST.append(process_id)
                     # Open the process and inject the DLL.
                     proc = Process(
                         options=self.analyzer.options,
@@ -1478,7 +1507,9 @@ class CommandPipeHandler:
                         self.analyzer.CRITICAL_PROCESS_LIST.append(int(self.analyzer.SERVICES_PID))
                     log.info("Announced %s process name: %s pid: %d", "64-bit" if is_64bit else "32-bit", filename, process_id)
                     # We want to prevent multiple injection attempts if one is already underway
-                    if not in_protected_path(filename):
+                    if not in_protected_path(filepath):
+                        if process_id not in INJECT_LIST:
+                            INJECT_LIST.append(process_id)
                         _ = proc.inject(interest)
                         self.analyzer.LASTINJECT_TIME = timeit.default_timer()
                         self.analyzer.NUM_INJECTED += 1

@@ -15,14 +15,16 @@
     Areas, each with a -Skip switch:
       * Defender     - real-time/behavior/IOAV/script policies, MAPS off, service Start=4, tasks off.
       * Updates      - NoAutoUpdate, Delivery Optimization off, Store auto-download off, services and
-                       UpdateOrchestrator/WindowsUpdate/WaaSMedic tasks off, release pinned.
+                       UpdateOrchestrator/WindowsUpdate/WaaSMedic tasks off, release pinned, and WU
+                       pointed at a dead local WSUS with Microsoft's servers blocked by policy.
       * Edge         - EdgeUpdate services/tasks off and its folder renamed (Edge ignores its update
                        policies off-domain), Enhanced Security off, new-tab MSN content off,
                        background activity off; typo protection and network prediction off as
                        user-changeable defaults. Edge SmartScreen stays on (domain-only policy).
       * Noise        - telemetry, error reporting, search/Cortana/Widgets/Copilot/Recall, consumer
                        features, background Store apps and silent installs, lock-screen Spotlight,
-                       OneDrive, time sync, mid-analysis maintenance tasks, LLMNR/NetBIOS/SSDP/Teredo.
+                       OneDrive (uninstalled, with its tasks and queued BITS jobs), the To Do and Maps
+                       apps, time sync, mid-analysis maintenance tasks, LLMNR/NetBIOS/SSDP/Teredo/WPAD.
     SmartScreen/MOTW, Smart App Control, VBS/HVCI, BitLocker, analysis conveniences (UAC, sleep,
     System Restore, Explorer, black desktop) and the firewall rule for CAPEsolo-mcp run
     unconditionally.
@@ -30,7 +32,10 @@
     [warn] lines never fail the run: they are protected update tasks still enabled after a retry as
     SYSTEM, or user-changeable preferences (background, lock screen) changed since apply.
 
-    Run once on a clean VM, verify, then snapshot the state the sandbox reverts to.
+    Run once on a clean VM, verify, then snapshot the state the sandbox reverts to. Take the snapshot
+    only after the guest has been up at least 15 minutes: the revert restores memory, so the uptime
+    a sample sees is the uptime at snapshot time, and samples check it. Waiting also keeps the
+    logon-time Bing/Start lookups out of the snapshot.
 
 .PARAMETER AuditOnly
     Print [ok]/[!!]/[n/a] per item and change nothing. Exits 1 if any item is [!!], so a caller
@@ -328,6 +333,16 @@ CustomItem Updates 'release pinned (TargetReleaseVersion)' `
         Set-RegValue "$POL\Windows\WindowsUpdate" 'ProductVersion' $productVersion 'String'
         Set-RegValue "$POL\Windows\WindowsUpdate" 'TargetReleaseVersionInfo' $display 'String'
     }
+# Point Windows Update at a dead local WSUS and block Microsoft's servers. These are policy keys, so
+# they hold even if WaaSMedic re-enables a service or task. Side effect: Features on Demand and
+# language packs cannot be added while they are set.
+$wu = "$POL\Windows\WindowsUpdate"
+RegItem Updates 'WU server -> dead local WSUS'        $wu 'WUServer' 'http://127.0.0.1:8530' 'String'
+RegItem Updates 'WU status server -> dead local WSUS' $wu 'WUStatusServer' 'http://127.0.0.1:8530' 'String'
+RegItem Updates 'use the WSUS server above'           "$wu\AU" 'UseWUServer' 1
+RegItem Updates 'no Windows Update internet locations' $wu 'DoNotConnectToWindowsUpdateInternetLocations' 1
+RegItem Updates 'Windows Update access off'           $wu 'DisableWindowsUpdateAccess' 1
+RegItem Updates 'Windows Update UI access off'        $wu 'SetDisableUXWUAccess' 1
 
 # --- Edge. On a standalone guest (not AD/Entra-joined, not MDM-enrolled) Edge ignores its
 #     domain-only policies - the EdgeUpdate policies, SmartScreenEnabled/SmartScreenPuaEnabled,
@@ -439,14 +454,55 @@ CustomItem Noise 'lock-screen Spotlight and tips off (user-changeable)' `
 RegItem Noise 'silent Store app installs off' $cdm 'SilentInstalledAppsEnabled' 0
 RegItem Noise 'background Store apps off'     "$POL\Windows\AppPrivacy" 'LetAppsRunInBackground' 2
 RegItem Noise 'OneDrive sync off'   "$POL\Windows\OneDrive" 'DisableFileSyncNGSC' 1
+# The sync policy alone leaves OneDrive's updater running: its Run key, 'OneDrive *' tasks and
+# Standalone Updater still reach g.live.com, oneclient.sfx.ms and ecs.office.com. Uninstall it.
+$oneDriveExes = @("$env:LOCALAPPDATA\Microsoft\OneDrive\OneDrive.exe",
+                  "$env:ProgramFiles\Microsoft OneDrive\OneDrive.exe",
+                  "${env:ProgramFiles(x86)}\Microsoft OneDrive\OneDrive.exe")
+CustomItem Noise 'OneDrive uninstalled' `
+    {
+        foreach ($p in $oneDriveExes) { if (Test-Path $p) { return $false } }
+        $null -eq (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name OneDrive -ErrorAction SilentlyContinue)
+    } `
+    {
+        Stop-Process -Name OneDrive, OneDriveStandaloneUpdater -Force -ErrorAction SilentlyContinue
+        $setup = @(Get-ChildItem "$env:LOCALAPPDATA\Microsoft\OneDrive", "$env:ProgramFiles\Microsoft OneDrive" -Filter OneDriveSetup.exe -Recurse -ErrorAction SilentlyContinue) +
+                 @(Get-Item "$env:SystemRoot\System32\OneDriveSetup.exe", "$env:SystemRoot\SysWOW64\OneDriveSetup.exe" -ErrorAction SilentlyContinue) |
+                 Select-Object -First 1
+        if ($setup) { Start-Process $setup.FullName -ArgumentList '/uninstall' -Wait }
+        Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name OneDrive -ErrorAction SilentlyContinue
+        Remove-Item "$env:LOCALAPPDATA\Microsoft\OneDrive" -Recurse -Force -ErrorAction SilentlyContinue
+    }
+TaskItem Noise 'OneDrive tasks off' '\' 'OneDrive*'
+# OneDrive also leaves BITS jobs (PreSignInSettingsConfigJSON -> g.live.com) that keep retrying after
+# the uninstall. Only SYSTEM can cancel jobs owned by another logon session.
+CustomItem Noise 'no queued BITS jobs' `
+    { @(Get-BitsTransfer -AllUsers -ErrorAction SilentlyContinue).Count -eq 0 } `
+    { Invoke-AsSystem 'bitsadmin.exe /reset /allusers | Out-Null' }
 SvcItem Noise 'service w32time disabled' 'w32time' 4
 RegItem Noise 'Maps auto-update off' "$POL\Windows\Maps" 'AutoDownloadAndUpdateMapData' 0
 SvcItem Noise 'service MapsBroker disabled' 'MapsBroker' 4
+# Microsoft To Do's background task queries to-do.microsoft.com and maps.windows.com. Remove it and
+# Maps for all users and from the provisioned image, so a new profile does not get them back.
+$removeApps = @('Microsoft.Todos', 'Microsoft.WindowsMaps')
+CustomItem Noise 'To Do and Maps apps removed' `
+    {
+        @(Get-AppxPackage -AllUsers | Where-Object { $removeApps -contains $_.Name }).Count -eq 0 -and
+        @(Get-AppxProvisionedPackage -Online | Where-Object { $removeApps -contains $_.DisplayName }).Count -eq 0
+    } `
+    {
+        Get-AppxPackage -AllUsers | Where-Object { $removeApps -contains $_.Name } |
+            ForEach-Object { Remove-AppxPackage -Package $_.PackageFullName -AllUsers }
+        Get-AppxProvisionedPackage -Online | Where-Object { $removeApps -contains $_.DisplayName } |
+            ForEach-Object { Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName | Out-Null }
+    }
 RegItem Noise 'font provider off'   "$POL\Windows\System" 'EnableFontProviders' 0
 RegItem Noise 'LLMNR off'           "$POL\Windows NT\DNSClient" 'EnableMulticast' 0
 SvcItem Noise 'service SSDPSRV disabled' 'SSDPSRV' 4
 SvcItem Noise 'service upnphost disabled' 'upnphost' 4
 RegItem Noise 'Teredo disabled' "$POL\Windows\TCPIP\v6Transition" 'Teredo_State' 'Disabled' 'String'
+# WinHTTP proxy auto-discovery sends a 'wpad' lookup to whatever resolver the route provides.
+RegItem Noise 'WPAD proxy auto-discovery off' 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp' 'DisableWpad' 1
 # NetBIOS over TCP off on every TCP/IP interface (NetbiosOptions=2).
 $nbtRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces'
 CustomItem Noise 'NetBIOS over TCP off (all interfaces)' `
@@ -512,6 +568,9 @@ CustomItem Convenience 'System Restore off' `
     }
 RegItem Convenience 'file extensions shown' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'HideFileExt' 0
 RegItem Convenience 'hidden files shown'    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'Hidden' 1
+# With wscsvc disabled (Defender area), Security and Maintenance raises a 'Turn on Windows Security
+# Center' toast after every boot; a snapshot taken while it shows puts it in every screenshot.
+RegItem Convenience 'Security and Maintenance toasts off' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.SecurityAndMaintenance' 'Enabled' 0
 # LocalMachine execution policy (what Set-ExecutionPolicy -Scope LocalMachine writes), for 64- and
 # 32-bit Windows PowerShell, so scripts run without -ExecutionPolicy. Not a policy key: still changeable.
 RegItem Convenience 'PowerShell execution policy Bypass (x64)' 'HKLM:\SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell' 'ExecutionPolicy' 'Bypass' 'String'
@@ -642,7 +701,7 @@ Write-Host ''
 if ($AuditOnly) {
     Write-Host "Audit complete. $($script:Gaps) item(s) marked [!!] (exit 1 if any). Run without -AuditOnly to apply." -ForegroundColor Cyan
 } elseif ($script:Gaps -eq 0) {
-    Write-Host 'Done. Every applicable item is satisfied. Reboot twice, re-run with -AuditOnly, then snapshot.' -ForegroundColor Cyan
+    Write-Host 'Done. Every applicable item is satisfied. Reboot twice, re-run with -AuditOnly, then snapshot once the guest has been up 15+ minutes.' -ForegroundColor Cyan
 } else {
     Write-Host "Done, but $($script:Gaps) item(s) remain [!!]. If they are Defender keys, Tamper Protection is likely on - see -DefenderSafeMode." -ForegroundColor Yellow
 }

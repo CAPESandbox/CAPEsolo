@@ -33,6 +33,9 @@ from lib.common.defines import (
 log = logging.getLogger(__name__)
 
 BUFSIZE = 0x10000
+# Backoff for a pipe server that cannot create its named pipe.
+PIPE_RETRY_DELAY_MS = 100
+MAX_PIPE_FAILURES = 100
 open_handles = set()
 INVALID_HANDLE_VALUE_PTR = c_void_p(-1).value
 
@@ -183,6 +186,8 @@ class PipeServer(threading.Thread):
         self.handlers = set()
 
     def run(self):
+        consecutive_failures = 0
+
         while self.do_run:
             # Create the Named Pipe.
             sd = SECURITY_DESCRIPTOR()
@@ -217,10 +222,20 @@ class PipeServer(threading.Thread):
                     byref(sa),  # None,
                 )
 
-            if pipe_handle in (None, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE_PTR):
-                error_code = KERNEL32.GetLastError()
-                log.warning("Error creating log server pipe: Error code %s", str(error_code))
+            if not pipe_handle or pipe_handle in (INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE_PTR):
+                # Without the sleep this is a spin loop that burns a core and floods the log
+                # for the rest of the analysis when the pipe can never be created.
+                consecutive_failures += 1
+                if consecutive_failures == 1:
+                    error_code = KERNEL32.GetLastError()
+                    log.warning("Error creating log server pipe: Error code %s", str(error_code))
+                if consecutive_failures >= MAX_PIPE_FAILURES:
+                    log.error("Giving up on pipe server %s after %d consecutive failures", self.pipe_name, consecutive_failures)
+                    return
+                KERNEL32.Sleep(PIPE_RETRY_DELAY_MS)
                 continue
+
+            consecutive_failures = 0
 
             if KERNEL32.ConnectNamedPipe(pipe_handle, None) or KERNEL32.GetLastError() == ERROR_PIPE_CONNECTED:
                 handler = self.pipe_handler(pipe_handle, **self.kwargs)
